@@ -4,6 +4,24 @@ import { jwtDecode, JwtPayload } from "jwt-decode";
 import { Subject, Subscription } from "rxjs";
 import * as fs from "fs";
 import * as path from "path";
+import { ApiKeyStore } from "./apiKeyStore";
+
+function createApiKeyStore(secrets: vscode.SecretStorage) {
+	const section = "infranodus-graph-view";
+	// Earlier versions saved globally. Never promote a workspace override into a shared secret.
+	const userKey = () => vscode.workspace.getConfiguration(section).inspect<string>("apiKey")?.globalValue;
+	return new ApiKeyStore(secrets, {
+		get: userKey,
+		clear: () => vscode.workspace.getConfiguration(section).update(
+			"apiKey", undefined, vscode.ConfigurationTarget.Global,
+		),
+		warn: () => {
+			void vscode.window.showWarningMessage(
+				"InfraNodus: a different or read-only API key remains in User Settings. Review the deprecated API key setting before removing it.",
+			);
+		},
+	});
+}
 
 interface CustomJwtPayload extends JwtPayload {
 	user?: {
@@ -566,10 +584,12 @@ export function activate(context: vscode.ExtensionContext) {
 		context.extensionUri,
 		context,
 	);
+	const apiKeys = createApiKeyStore(context.secrets);
 	const provider = new InfraNodusViewProvider(
 		context.extensionUri,
 		context,
 		clipboardProvider,
+		apiKeys,
 	);
 
 	context.subscriptions.push(
@@ -584,45 +604,24 @@ export function activate(context: vscode.ExtensionContext) {
 		vscode.commands.registerCommand(
 			"infranodus-graph-view.setApiKey",
 			async () => {
-				const existingKey = (await provider.getApiKey()) ?? "";
-
 				const apiKey = await vscode.window.showInputBox({
-					prompt: existingKey
-						? "Update your InfraNodus API Key (leave empty to remove)"
-						: "Enter your InfraNodus API Key",
+					prompt: "Enter your InfraNodus API key or leave empty to clear it from SecretStorage and User Settings",
 					password: true,
 					placeHolder: "Paste your InfraNodus API key here…",
-					value: existingKey,
 					ignoreFocusOut: true,
 				});
 
 				// User pressed Escape — leave existing key untouched.
 				if (apiKey === undefined) return;
 
-				const trimmed = apiKey.trim();
-
-				if (!trimmed) {
-					await context.secrets.delete("infranodus-api-key");
-					await vscode.workspace
-						.getConfiguration("infranodus-graph-view")
-						.update("apiKey", "", vscode.ConfigurationTarget.Global);
-					vscode.window.showInformationMessage(
-						"InfraNodus API key cleared. Using the free allowance.",
-					);
-					return;
-				}
-
 				try {
-					jwtDecode<CustomJwtPayload>(trimmed);
-				} catch (error) {
-					console.error("Error decoding JWT:", error);
+					const saved = await apiKeys.save(apiKey);
+					void vscode.window.showInformationMessage(
+						saved ? "API key saved securely." : "InfraNodus API key cleared. Using the free allowance.",
+					);
+				} catch {
+					void vscode.window.showErrorMessage("InfraNodus could not update the API key. Check SecretStorage and User Settings.");
 				}
-
-				await context.secrets.store("infranodus-api-key", trimmed);
-				await vscode.workspace
-					.getConfiguration("infranodus-graph-view")
-					.update("apiKey", trimmed, vscode.ConfigurationTarget.Global);
-				vscode.window.showInformationMessage("API key saved successfully!");
 			},
 		),
 		vscode.commands.registerCommand(
@@ -1354,6 +1353,7 @@ class InfraNodusViewProvider implements vscode.WebviewViewProvider {
 		private readonly _extensionUri: vscode.Uri,
 		private readonly _context: vscode.ExtensionContext,
 		private readonly _clipboardProvider: ClipboardViewProvider,
+		private readonly apiKeys: ApiKeyStore,
 	) {}
 
 	public getInfraNodusStopwords(): string[] {
@@ -2497,40 +2497,22 @@ class InfraNodusViewProvider implements vscode.WebviewViewProvider {
 	}
 
 	public async getApiKey(): Promise<string | undefined> {
-		const configuredApiKey = vscode.workspace
-			.getConfiguration("infranodus-graph-view")
-			.get<string>("apiKey")
-			?.trim();
-
-		if (configuredApiKey) return configuredApiKey;
-
-		const storedSecret = await this._context.secrets.get(
-			"infranodus-api-key",
-		);
-		if (!storedSecret) return undefined;
-
-		// The visible setting was explicitly cleared by the user but a stale
-		// key from an earlier session still lingers in secret storage. Drop
-		// it so subsequent requests use the free anonymous allowance instead
-		// of sending an invalid token that the server will reject.
-		await this._context.secrets.delete("infranodus-api-key");
-		return undefined;
+		return this.apiKeys.get();
 	}
 
 	private notifyNoApiKey() {
-		const openSettings = "Open Settings";
+		const setKey = "Set API Key";
 		const getKey = "Get an API Key";
 		vscode.window
 			.showInformationMessage(
-				"InfraNodus is running without an API key — some features may be unavailable or rate-limited. Get a key at https://infranodus.com/api-access and add it in the extension's settings.",
+				"InfraNodus is running without an API key — some features may be unavailable or rate-limited. Get a key at https://infranodus.com/api-access and add it with the \"InfraNodus Graph: Set API Key\" command.",
+				setKey,
 				getKey,
-				openSettings,
 			)
 			.then((choice) => {
-				if (choice === openSettings) {
+				if (choice === setKey) {
 					vscode.commands.executeCommand(
-						"workbench.action.openSettings",
-						"infranodus-graph-view.apiKey",
+						"infranodus-graph-view.setApiKey",
 					);
 				} else if (choice === getKey) {
 					vscode.env.openExternal(
@@ -2546,21 +2528,20 @@ class InfraNodusViewProvider implements vscode.WebviewViewProvider {
 	 * popup with quick actions to get/update the key.
 	 */
 	private notifyApiKeyNeeded(serverMessage?: string) {
-		const openSettings = "Open Settings";
+		const setKey = "Set API Key";
 		const getKey = "Get an API Key";
 		const fallback =
-			"InfraNodus needs an API key for this request — your free allowance may be exhausted or the existing key is no longer valid. Get a key at https://infranodus.com/api-access and add it in the extension's settings.";
+			"InfraNodus needs an API key for this request — your free allowance may be exhausted or the existing key is no longer valid. Get a key at https://infranodus.com/api-access and add it with the \"InfraNodus Graph: Set API Key\" command.";
 		const message =
 			serverMessage && serverMessage.trim().length > 0
 				? serverMessage
 				: fallback;
 		vscode.window
-			.showInformationMessage(message, getKey, openSettings)
+			.showInformationMessage(message, setKey, getKey)
 			.then((choice) => {
-				if (choice === openSettings) {
+				if (choice === setKey) {
 					vscode.commands.executeCommand(
-						"workbench.action.openSettings",
-						"infranodus-graph-view.apiKey",
+						"infranodus-graph-view.setApiKey",
 					);
 				} else if (choice === getKey) {
 					vscode.env.openExternal(
@@ -2581,22 +2562,21 @@ class InfraNodusViewProvider implements vscode.WebviewViewProvider {
 		if (apiKey) return true;
 
 		const signUp = "Sign Up";
-		const openSettings = "Open Settings";
+		const setKey = "Set API Key";
 		vscode.window
 			.showInformationMessage(
-				"Exporting to InfraNodus requires a free account. Anonymous requests run the analysis but cannot save graphs. Sign up for a free account at https://infranodus.com to export and save data to graphs.",
+				"Exporting to InfraNodus requires a free account. Anonymous requests run the analysis but cannot save graphs. Sign up for a free account at https://infranodus.com to export and save data to graphs, then run the \"InfraNodus Graph: Set API Key\" command.",
 				signUp,
-				openSettings,
+				setKey,
 			)
 			.then((choice) => {
 				if (choice === signUp) {
 					vscode.env.openExternal(
 						this.withUtm("https://infranodus.com/api-access"),
 					);
-				} else if (choice === openSettings) {
+				} else if (choice === setKey) {
 					vscode.commands.executeCommand(
-						"workbench.action.openSettings",
-						"infranodus-graph-view.apiKey",
+						"infranodus-graph-view.setApiKey",
 					);
 				}
 			});

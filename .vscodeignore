@@ -7,6 +7,8 @@
 .env
 .env.*
 src/**/*.ts
+test/**
+.vscode-test/**
 out/**/*.map
 node_modules/**
 resources/*.gif
