@@ -1503,7 +1503,7 @@ class InfraNodusViewProvider implements vscode.WebviewViewProvider {
 					await this.processDocument();
 					return;
 				case "updateRemovedNodes": {
-					const incoming = Array.isArray(message.payload)
+					const incoming: string[] = Array.isArray(message.payload)
 						? message.payload.filter(
 								(w: unknown): w is string => typeof w === "string",
 							)
