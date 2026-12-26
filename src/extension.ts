@@ -1351,6 +1351,9 @@ class InfraNodusViewProvider implements vscode.WebviewViewProvider {
 	private _wordsToHide: string[] = [];
 	private _lastProcessedKey: string = "";
 	private _initialLoadDoneForKey: string | null = null;
+	// Set when the iframe was initialized without a readable key, so the next
+	// reload can retry once SecretStorage is available again.
+	private _keyAccessFailed = false;
 	/**
 	 * What the currently open export preview holds, when it isn't just the
 	 * analyzed document (e.g. an AI advice response). Used for the manifest
@@ -1512,6 +1515,13 @@ class InfraNodusViewProvider implements vscode.WebviewViewProvider {
 					vscode.window.showErrorMessage(message.error);
 					return;
 				case "reload":
+					if (this._keyAccessFailed) {
+						// The iframe navigates again, so it needs a full LOAD_JSON.
+						// Not awaited, as in resolveWebviewView, so processDocument
+						// still captures the document that is active right now.
+						this._initialLoadDoneForKey = null;
+						void this.initializeWebview();
+					}
 					await this.processDocument();
 					return;
 				case "updateRemovedNodes": {
@@ -2046,16 +2056,17 @@ class InfraNodusViewProvider implements vscode.WebviewViewProvider {
 					return;
 				}
 				case "exportAnalyzedContextToInfraNodus":
-					if (!(await this.ensureCanExport())) {
+					if (await this.exportBlockedReason()) {
 						return;
 					}
 					await this.exportAnalyzedContextToInfraNodus();
 					return;
 				case "requestAiAdviceExportPreview": {
-					if (!(await this.ensureCanExport())) {
+					const blocked = await this.exportBlockedReason();
+					if (blocked) {
 						this._view?.webview.postMessage({
 							command: "exportPreviewUnavailable",
-							reason: "An InfraNodus account is required to export.",
+							reason: blocked,
 						});
 						return;
 					}
@@ -2085,10 +2096,11 @@ class InfraNodusViewProvider implements vscode.WebviewViewProvider {
 					return;
 				}
 				case "requestExportPreview": {
-					if (!(await this.ensureCanExport())) {
+					const blocked = await this.exportBlockedReason();
+					if (blocked) {
 						this._view?.webview.postMessage({
 							command: "exportPreviewUnavailable",
-							reason: "An InfraNodus account is required to export.",
+							reason: blocked,
 						});
 						return;
 					}
@@ -2115,11 +2127,12 @@ class InfraNodusViewProvider implements vscode.WebviewViewProvider {
 					return;
 				}
 				case "submitExportToInfraNodus": {
-					if (!(await this.ensureCanExport())) {
+					const blocked = await this.exportBlockedReason();
+					if (blocked) {
 						this._view?.webview.postMessage({
 							command: "exportToInfraNodusResult",
 							success: false,
-							error: "An InfraNodus account is required to export.",
+							error: blocked,
 						});
 						return;
 					}
@@ -2399,14 +2412,16 @@ class InfraNodusViewProvider implements vscode.WebviewViewProvider {
 			return;
 		}
 
-		const apiKey = await this.getApiKey();
-		if (!apiKey) {
-			this.notifyNoApiKey();
-		}
-
-		const formattedApiKey = this.formatAuthHeader(apiKey);
-
 		try {
+			// Inside the try so a SecretStorage failure reaches the webview
+			// error path below instead of leaving the panel loading.
+			const apiKey = await this.getApiKey();
+			if (!apiKey) {
+				this.notifyNoApiKey();
+			}
+
+			const formattedApiKey = this.formatAuthHeader(apiKey);
+
 			const aiAdviceUrl = `${this.getServerUrl()}/api/v1/graphAiAdvice`;
 			console.log("[InfraNodus][ext] POST →", aiAdviceUrl, {
 				action,
@@ -2570,14 +2585,21 @@ class InfraNodusViewProvider implements vscode.WebviewViewProvider {
 	}
 
 	/**
-	 * Show an export-specific popup explaining that anonymous requests cannot
-	 * persist graphs. Returns true when the user has an API key configured
-	 * (export may proceed); false when there is no key (export was blocked
-	 * and the user has been notified).
+	 * Returns undefined when the user has an API key configured (export may
+	 * proceed). Otherwise returns the reason export is blocked: no key (an
+	 * export-specific popup explains that anonymous requests cannot persist
+	 * graphs) or a failed key lookup (already reported by getApiKey).
 	 */
-	private async ensureCanExport(): Promise<boolean> {
-		const apiKey = await this.getApiKey();
-		if (apiKey) return true;
+	private async exportBlockedReason(): Promise<string | undefined> {
+		let apiKey: string | undefined;
+		try {
+			apiKey = await this.getApiKey();
+		} catch (error) {
+			// getApiKey already reported the failure. Return its message so
+			// every caller can finish its webview response with the real cause.
+			return getInfraNodusRequestErrorMessage(error);
+		}
+		if (apiKey) return undefined;
 
 		const signUp = "Sign Up";
 		const setKey = "Set API Key";
@@ -2598,7 +2620,7 @@ class InfraNodusViewProvider implements vscode.WebviewViewProvider {
 					);
 				}
 			});
-		return false;
+		return "An InfraNodus account is required to export.";
 	}
 
 	private formatAuthHeader(apiKey: string | undefined): string {
@@ -2672,15 +2694,10 @@ class InfraNodusViewProvider implements vscode.WebviewViewProvider {
 		// API forces doNotSave=true for the demo apiToken). Block here and
 		// show the dedicated sign-up prompt instead of making a request that
 		// would silently succeed but save nothing.
-		if (!(await this.ensureCanExport())) {
-			return {
-				success: false,
-				error: "An InfraNodus account is required to export.",
-			};
+		const blocked = await this.exportBlockedReason();
+		if (blocked) {
+			return { success: false, error: blocked };
 		}
-
-		const apiKey = await this.getApiKey();
-		const formattedApiKey = this.formatAuthHeader(apiKey);
 
 		const exportStopwords = Array.from(
 			new Set([...this.getInfraNodusStopwords(), ...this._wordsToHide]),
@@ -2702,6 +2719,10 @@ class InfraNodusViewProvider implements vscode.WebviewViewProvider {
 		};
 
 		try {
+			// Inside the try so a SecretStorage failure returns an export
+			// error to the webview instead of rejecting.
+			const apiKey = await this.getApiKey();
+			const formattedApiKey = this.formatAuthHeader(apiKey);
 			this._view?.webview.postMessage({ command: "showLoading" });
 			// extendedGraphSummary + includeGraphSummary carry the topics,
 			// content gaps and structural overview we record in
@@ -2897,7 +2918,7 @@ class InfraNodusViewProvider implements vscode.WebviewViewProvider {
 	}
 
 	public async exportAnalyzedContextToInfraNodus() {
-		if (!(await this.ensureCanExport())) {
+		if (await this.exportBlockedReason()) {
 			return;
 		}
 
@@ -3959,7 +3980,15 @@ class InfraNodusViewProvider implements vscode.WebviewViewProvider {
 			return;
 		}
 
-		const apiKey = await this.getApiKey();
+		// A SecretStorage failure must not leave the iframe blank. Load it
+		// without the user id; getApiKey has already reported the error.
+		let apiKey: string | undefined;
+		try {
+			apiKey = await this.getApiKey();
+			this._keyAccessFailed = false;
+		} catch {
+			this._keyAccessFailed = true;
+		}
 		let currentUser = "";
 
 		if (apiKey) {
