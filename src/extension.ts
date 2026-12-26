@@ -4,6 +4,36 @@ import { jwtDecode, JwtPayload } from "jwt-decode";
 import { Subject, Subscription } from "rxjs";
 import * as fs from "fs";
 import * as path from "path";
+import { ApiKeyStore } from "./apiKeyStore";
+
+function createApiKeyStore(secrets: vscode.SecretStorage) {
+	const section = "infranodus-graph-view";
+	// Earlier versions saved globally. Never promote a workspace override into a shared secret.
+	let warnedWorkspace = false;
+	const userKey = () => {
+		const setting = vscode.workspace.getConfiguration(section).inspect<string>("apiKey");
+		if (!warnedWorkspace && (setting?.workspaceValue || vscode.workspace.workspaceFolders?.some(folder =>
+			vscode.workspace.getConfiguration(section, folder.uri).inspect<string>("apiKey")?.workspaceFolderValue
+		))) {
+			warnedWorkspace = true;
+			void vscode.window.showWarningMessage(
+				"InfraNodus ignores legacy workspace keys. Use InfraNodus Graph: Set API Key for this user and remove workspace copies manually.",
+			);
+		}
+		return setting?.globalValue;
+	};
+	return new ApiKeyStore(secrets, {
+		get: userKey,
+		clear: () => vscode.workspace.getConfiguration(section).update(
+			"apiKey", undefined, vscode.ConfigurationTarget.Global,
+		),
+		warn: () => {
+			void vscode.window.showWarningMessage(
+				"InfraNodus: a different or read-only API key remains in User Settings. Review the deprecated API key setting before removing it.",
+			);
+		},
+	});
+}
 
 interface CustomJwtPayload extends JwtPayload {
 	user?: {
@@ -566,10 +596,12 @@ export function activate(context: vscode.ExtensionContext) {
 		context.extensionUri,
 		context,
 	);
+	const apiKeys = createApiKeyStore(context.secrets);
 	const provider = new InfraNodusViewProvider(
 		context.extensionUri,
 		context,
 		clipboardProvider,
+		apiKeys,
 	);
 
 	context.subscriptions.push(
@@ -584,45 +616,24 @@ export function activate(context: vscode.ExtensionContext) {
 		vscode.commands.registerCommand(
 			"infranodus-graph-view.setApiKey",
 			async () => {
-				const existingKey = (await provider.getApiKey()) ?? "";
-
 				const apiKey = await vscode.window.showInputBox({
-					prompt: existingKey
-						? "Update your InfraNodus API Key (leave empty to remove)"
-						: "Enter your InfraNodus API Key",
+					prompt: "Enter your InfraNodus API key or leave empty to clear it from SecretStorage and User Settings",
 					password: true,
 					placeHolder: "Paste your InfraNodus API key here…",
-					value: existingKey,
 					ignoreFocusOut: true,
 				});
 
 				// User pressed Escape — leave existing key untouched.
 				if (apiKey === undefined) return;
 
-				const trimmed = apiKey.trim();
-
-				if (!trimmed) {
-					await context.secrets.delete("infranodus-api-key");
-					await vscode.workspace
-						.getConfiguration("infranodus-graph-view")
-						.update("apiKey", "", vscode.ConfigurationTarget.Global);
-					vscode.window.showInformationMessage(
-						"InfraNodus API key cleared. Using the free allowance.",
-					);
-					return;
-				}
-
 				try {
-					jwtDecode<CustomJwtPayload>(trimmed);
-				} catch (error) {
-					console.error("Error decoding JWT:", error);
+					const saved = await apiKeys.save(apiKey);
+					void vscode.window.showInformationMessage(
+						saved ? "API key saved securely." : "InfraNodus API key cleared. Using the free allowance.",
+					);
+				} catch {
+					void vscode.window.showErrorMessage("InfraNodus could not update the API key. Check SecretStorage and User Settings.");
 				}
-
-				await context.secrets.store("infranodus-api-key", trimmed);
-				await vscode.workspace
-					.getConfiguration("infranodus-graph-view")
-					.update("apiKey", trimmed, vscode.ConfigurationTarget.Global);
-				vscode.window.showInformationMessage("API key saved successfully!");
 			},
 		),
 		vscode.commands.registerCommand(
@@ -1340,6 +1351,9 @@ class InfraNodusViewProvider implements vscode.WebviewViewProvider {
 	private _wordsToHide: string[] = [];
 	private _lastProcessedKey: string = "";
 	private _initialLoadDoneForKey: string | null = null;
+	// Set when the iframe was initialized without a readable key, so the next
+	// reload can retry once SecretStorage is available again.
+	private _keyAccessFailed = false;
 	/**
 	 * What the currently open export preview holds, when it isn't just the
 	 * analyzed document (e.g. an AI advice response). Used for the manifest
@@ -1354,6 +1368,7 @@ class InfraNodusViewProvider implements vscode.WebviewViewProvider {
 		private readonly _extensionUri: vscode.Uri,
 		private readonly _context: vscode.ExtensionContext,
 		private readonly _clipboardProvider: ClipboardViewProvider,
+		private readonly apiKeys: ApiKeyStore,
 	) {}
 
 	public getInfraNodusStopwords(): string[] {
@@ -1500,10 +1515,17 @@ class InfraNodusViewProvider implements vscode.WebviewViewProvider {
 					vscode.window.showErrorMessage(message.error);
 					return;
 				case "reload":
+					if (this._keyAccessFailed) {
+						// The iframe navigates again, so it needs a full LOAD_JSON.
+						// Not awaited, as in resolveWebviewView, so processDocument
+						// still captures the document that is active right now.
+						this._initialLoadDoneForKey = null;
+						void this.initializeWebview();
+					}
 					await this.processDocument();
 					return;
 				case "updateRemovedNodes": {
-					const incoming = Array.isArray(message.payload)
+					const incoming: string[] = Array.isArray(message.payload)
 						? message.payload.filter(
 								(w: unknown): w is string => typeof w === "string",
 							)
@@ -2034,16 +2056,17 @@ class InfraNodusViewProvider implements vscode.WebviewViewProvider {
 					return;
 				}
 				case "exportAnalyzedContextToInfraNodus":
-					if (!(await this.ensureCanExport())) {
+					if (await this.exportBlockedReason()) {
 						return;
 					}
 					await this.exportAnalyzedContextToInfraNodus();
 					return;
 				case "requestAiAdviceExportPreview": {
-					if (!(await this.ensureCanExport())) {
+					const blocked = await this.exportBlockedReason();
+					if (blocked) {
 						this._view?.webview.postMessage({
 							command: "exportPreviewUnavailable",
-							reason: "An InfraNodus account is required to export.",
+							reason: blocked,
 						});
 						return;
 					}
@@ -2073,10 +2096,11 @@ class InfraNodusViewProvider implements vscode.WebviewViewProvider {
 					return;
 				}
 				case "requestExportPreview": {
-					if (!(await this.ensureCanExport())) {
+					const blocked = await this.exportBlockedReason();
+					if (blocked) {
 						this._view?.webview.postMessage({
 							command: "exportPreviewUnavailable",
-							reason: "An InfraNodus account is required to export.",
+							reason: blocked,
 						});
 						return;
 					}
@@ -2103,11 +2127,12 @@ class InfraNodusViewProvider implements vscode.WebviewViewProvider {
 					return;
 				}
 				case "submitExportToInfraNodus": {
-					if (!(await this.ensureCanExport())) {
+					const blocked = await this.exportBlockedReason();
+					if (blocked) {
 						this._view?.webview.postMessage({
 							command: "exportToInfraNodusResult",
 							success: false,
-							error: "An InfraNodus account is required to export.",
+							error: blocked,
 						});
 						return;
 					}
@@ -2387,14 +2412,16 @@ class InfraNodusViewProvider implements vscode.WebviewViewProvider {
 			return;
 		}
 
-		const apiKey = await this.getApiKey();
-		if (!apiKey) {
-			this.notifyNoApiKey();
-		}
-
-		const formattedApiKey = this.formatAuthHeader(apiKey);
-
 		try {
+			// Inside the try so a SecretStorage failure reaches the webview
+			// error path below instead of leaving the panel loading.
+			const apiKey = await this.getApiKey();
+			if (!apiKey) {
+				this.notifyNoApiKey();
+			}
+
+			const formattedApiKey = this.formatAuthHeader(apiKey);
+
 			const aiAdviceUrl = `${this.getServerUrl()}/api/v1/graphAiAdvice`;
 			console.log("[InfraNodus][ext] POST →", aiAdviceUrl, {
 				action,
@@ -2497,40 +2524,28 @@ class InfraNodusViewProvider implements vscode.WebviewViewProvider {
 	}
 
 	public async getApiKey(): Promise<string | undefined> {
-		const configuredApiKey = vscode.workspace
-			.getConfiguration("infranodus-graph-view")
-			.get<string>("apiKey")
-			?.trim();
-
-		if (configuredApiKey) return configuredApiKey;
-
-		const storedSecret = await this._context.secrets.get(
-			"infranodus-api-key",
-		);
-		if (!storedSecret) return undefined;
-
-		// The visible setting was explicitly cleared by the user but a stale
-		// key from an earlier session still lingers in secret storage. Drop
-		// it so subsequent requests use the free anonymous allowance instead
-		// of sending an invalid token that the server will reject.
-		await this._context.secrets.delete("infranodus-api-key");
-		return undefined;
+		try {
+			return await this.apiKeys.get();
+		} catch {
+			const message = "InfraNodus could not access or verify SecretStorage. Check your system keychain and retry. No legacy key was removed.";
+			void vscode.window.showErrorMessage(message);
+			throw new Error(message);
+		}
 	}
 
 	private notifyNoApiKey() {
-		const openSettings = "Open Settings";
+		const setKey = "Set API Key";
 		const getKey = "Get an API Key";
 		vscode.window
 			.showInformationMessage(
-				"InfraNodus is running without an API key — some features may be unavailable or rate-limited. Get a key at https://infranodus.com/api-access and add it in the extension's settings.",
+				"InfraNodus is running without an API key — some features may be unavailable or rate-limited. Get a key at https://infranodus.com/api-access and add it with the \"InfraNodus Graph: Set API Key\" command.",
+				setKey,
 				getKey,
-				openSettings,
 			)
 			.then((choice) => {
-				if (choice === openSettings) {
+				if (choice === setKey) {
 					vscode.commands.executeCommand(
-						"workbench.action.openSettings",
-						"infranodus-graph-view.apiKey",
+						"infranodus-graph-view.setApiKey",
 					);
 				} else if (choice === getKey) {
 					vscode.env.openExternal(
@@ -2546,21 +2561,20 @@ class InfraNodusViewProvider implements vscode.WebviewViewProvider {
 	 * popup with quick actions to get/update the key.
 	 */
 	private notifyApiKeyNeeded(serverMessage?: string) {
-		const openSettings = "Open Settings";
+		const setKey = "Set API Key";
 		const getKey = "Get an API Key";
 		const fallback =
-			"InfraNodus needs an API key for this request — your free allowance may be exhausted or the existing key is no longer valid. Get a key at https://infranodus.com/api-access and add it in the extension's settings.";
+			"InfraNodus needs an API key for this request — your free allowance may be exhausted or the existing key is no longer valid. Get a key at https://infranodus.com/api-access and add it with the \"InfraNodus Graph: Set API Key\" command.";
 		const message =
 			serverMessage && serverMessage.trim().length > 0
 				? serverMessage
 				: fallback;
 		vscode.window
-			.showInformationMessage(message, getKey, openSettings)
+			.showInformationMessage(message, setKey, getKey)
 			.then((choice) => {
-				if (choice === openSettings) {
+				if (choice === setKey) {
 					vscode.commands.executeCommand(
-						"workbench.action.openSettings",
-						"infranodus-graph-view.apiKey",
+						"infranodus-graph-view.setApiKey",
 					);
 				} else if (choice === getKey) {
 					vscode.env.openExternal(
@@ -2571,36 +2585,42 @@ class InfraNodusViewProvider implements vscode.WebviewViewProvider {
 	}
 
 	/**
-	 * Show an export-specific popup explaining that anonymous requests cannot
-	 * persist graphs. Returns true when the user has an API key configured
-	 * (export may proceed); false when there is no key (export was blocked
-	 * and the user has been notified).
+	 * Returns undefined when the user has an API key configured (export may
+	 * proceed). Otherwise returns the reason export is blocked: no key (an
+	 * export-specific popup explains that anonymous requests cannot persist
+	 * graphs) or a failed key lookup (already reported by getApiKey).
 	 */
-	private async ensureCanExport(): Promise<boolean> {
-		const apiKey = await this.getApiKey();
-		if (apiKey) return true;
+	private async exportBlockedReason(): Promise<string | undefined> {
+		let apiKey: string | undefined;
+		try {
+			apiKey = await this.getApiKey();
+		} catch (error) {
+			// getApiKey already reported the failure. Return its message so
+			// every caller can finish its webview response with the real cause.
+			return getInfraNodusRequestErrorMessage(error);
+		}
+		if (apiKey) return undefined;
 
 		const signUp = "Sign Up";
-		const openSettings = "Open Settings";
+		const setKey = "Set API Key";
 		vscode.window
 			.showInformationMessage(
-				"Exporting to InfraNodus requires a free account. Anonymous requests run the analysis but cannot save graphs. Sign up for a free account at https://infranodus.com to export and save data to graphs.",
+				"Exporting to InfraNodus requires a free account. Anonymous requests run the analysis but cannot save graphs. Sign up for a free account at https://infranodus.com to export and save data to graphs, then run the \"InfraNodus Graph: Set API Key\" command.",
 				signUp,
-				openSettings,
+				setKey,
 			)
 			.then((choice) => {
 				if (choice === signUp) {
 					vscode.env.openExternal(
 						this.withUtm("https://infranodus.com/api-access"),
 					);
-				} else if (choice === openSettings) {
+				} else if (choice === setKey) {
 					vscode.commands.executeCommand(
-						"workbench.action.openSettings",
-						"infranodus-graph-view.apiKey",
+						"infranodus-graph-view.setApiKey",
 					);
 				}
 			});
-		return false;
+		return "An InfraNodus account is required to export.";
 	}
 
 	private formatAuthHeader(apiKey: string | undefined): string {
@@ -2674,15 +2694,10 @@ class InfraNodusViewProvider implements vscode.WebviewViewProvider {
 		// API forces doNotSave=true for the demo apiToken). Block here and
 		// show the dedicated sign-up prompt instead of making a request that
 		// would silently succeed but save nothing.
-		if (!(await this.ensureCanExport())) {
-			return {
-				success: false,
-				error: "An InfraNodus account is required to export.",
-			};
+		const blocked = await this.exportBlockedReason();
+		if (blocked) {
+			return { success: false, error: blocked };
 		}
-
-		const apiKey = await this.getApiKey();
-		const formattedApiKey = this.formatAuthHeader(apiKey);
 
 		const exportStopwords = Array.from(
 			new Set([...this.getInfraNodusStopwords(), ...this._wordsToHide]),
@@ -2704,6 +2719,10 @@ class InfraNodusViewProvider implements vscode.WebviewViewProvider {
 		};
 
 		try {
+			// Inside the try so a SecretStorage failure returns an export
+			// error to the webview instead of rejecting.
+			const apiKey = await this.getApiKey();
+			const formattedApiKey = this.formatAuthHeader(apiKey);
 			this._view?.webview.postMessage({ command: "showLoading" });
 			// extendedGraphSummary + includeGraphSummary carry the topics,
 			// content gaps and structural overview we record in
@@ -2899,7 +2918,7 @@ class InfraNodusViewProvider implements vscode.WebviewViewProvider {
 	}
 
 	public async exportAnalyzedContextToInfraNodus() {
-		if (!(await this.ensureCanExport())) {
+		if (await this.exportBlockedReason()) {
 			return;
 		}
 
@@ -3961,7 +3980,15 @@ class InfraNodusViewProvider implements vscode.WebviewViewProvider {
 			return;
 		}
 
-		const apiKey = await this.getApiKey();
+		// A SecretStorage failure must not leave the iframe blank. Load it
+		// without the user id; getApiKey has already reported the error.
+		let apiKey: string | undefined;
+		try {
+			apiKey = await this.getApiKey();
+			this._keyAccessFailed = false;
+		} catch {
+			this._keyAccessFailed = true;
+		}
 		let currentUser = "";
 
 		if (apiKey) {

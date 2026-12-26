@@ -2,6 +2,13 @@
 
 All notable changes to the **InfraNodus Graph View** extension are documented here.
 
+## Unreleased
+
+### Security
+
+- Store API keys exclusively in VS Code SecretStorage. Migrate the previous user setting on first use and remove only a matching copy after successful storage. Preserve conflicting settings and workspace values for manual review.
+- Use **Set API Key** for updates and removal. Reading an existing secret with an empty setting no longer deletes it.
+
 ## 0.8.1
 
 ### Added

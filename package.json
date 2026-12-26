@@ -58,7 +58,8 @@
 					"infranodus-graph-view.apiKey": {
 						"type": "string",
 						"default": "",
-						"description": "InfraNodus API key. Get one from infranodus.com → Settings → API. Stored in VS Code settings.json — use Settings Sync carefully."
+						"deprecationMessage": "Use InfraNodus Graph: Set API Key. The extension migrates the previous user setting to SecretStorage. Remove workspace copies manually.",
+						"description": "Legacy user setting for API key migration."
 					}
 				}
 			},
@@ -300,7 +301,22 @@
 		"compile": "npm run esbuild-base -- --sourcemap",
 		"watch": "npm run esbuild-base -- --sourcemap --watch",
 		"pretest": "npm run compile && npm run lint",
+		"test": "npm run test:unit && node --test test/extension.test.cjs",
+		"test:unit": "tsc --target es2020 --module commonjs --strict --outDir .vscode-test/unit test/apiKeyStore.test.ts && node --test .vscode-test/unit/test/apiKeyStore.test.js",
 		"lint": "eslint src --ext ts"
+	},
+	"eslintConfig": {
+		"root": true,
+		"parser": "@typescript-eslint/parser",
+		"rules": {
+			"no-cond-assign": "error",
+			"no-constant-condition": "error",
+			"no-debugger": "error",
+			"no-dupe-args": "error",
+			"no-eval": "error",
+			"no-throw-literal": "error",
+			"no-unreachable": "error"
+		}
 	},
 	"devDependencies": {
 		"@types/node": "^20.10.0",

@@ -92,7 +92,7 @@ When you point the extension at a code file or folder, it builds an **architectu
 0. Install the extension via the Extensions marketplace or manually (see instructions below for manual installation)
 1. Open VSCode's Secondary Side Bar (View -> Secondary Side Bar)
 2. Look for "InfraNodus Graph" view
-3. Get the API key at [https://infranodus.com/api-access](https://infranodus.com/api-access) and add it using the Key button in the graph window (bottom left) or using Cmd + Shift + P > InfraNodus API key menu in IDE's preferences
+3. Get the API key at [https://infranodus.com/api-access](https://infranodus.com/api-access) and add it using the Key button in the graph window (bottom left) or using Cmd + Shift + P > InfraNodus API key menu in IDE's preferences. VS Code stores the key in SecretStorage.
 4. You might want to move the InfraNodus graph view elsewhere. Right click the extension's icon and choose the new location for it.
 5. The graph should load automatically in the view for the currently active file. Click the Reload button if the graph doesn't load.
 6. Right-click on a file or folder to open it in the InfraNodus Graph view
@@ -104,6 +104,12 @@ When you point the extension at a code file or folder, it builds an **architectu
 12. You can also customize the type of processing. For instance, by default the extension will prioritize [[wiki links]] and #hashtags to words, but will also include single words if there are no [[wiki links]] in your text. You might want to choose to process [[wiki links]] only in the settings.
 13. You can add "stopwords" in the settings: the words and terms that the graph should not process. Useful for auxiliary terms and function names.
 14. By default, the extension uses **Auto** mode for content processing: prose files (`.md`, `.txt`, `.rst`, …) are parsed as text, and code files (`.ts`, `.py`, `.go`, …) are parsed as a code-architecture graph where nodes are functions/classes/variables and clicking a node jumps to its definition. You can override this in Settings → _InfraNodus: Text & Code Analysis_ → _Content To Send_ (e.g. force "Parsed Text Only", "Parsed Code", or "Full File Contents").
+
+### Upgrading from 0.9.6 or earlier
+
+On first use the extension moves the old user-level key to SecretStorage before clearing the matching setting. A different existing secret wins. Review any conflicting or read-only user setting manually. Workspace and folder keys are never imported into your user account or erased. If you configured only a workspace key, use **InfraNodus Graph: Set API Key** and remove the old setting manually. Rotate any key that was shared or committed. Older versions can delete the migrated secret if you downgrade.
+
+SecretStorage is local to each machine. If Settings Sync removes the old setting on another machine before migration, run **InfraNodus Graph: Set API Key** there. If secure storage is unavailable, unlock your system keychain and retry. The extension will not send a request with a plaintext fallback key.
 
 ## How to Position the Extension in the Right Sidebar
 
