@@ -109,6 +109,8 @@ When you point the extension at a code file or folder, it builds an **architectu
 
 On first use the extension moves the old user-level key to SecretStorage before clearing the matching setting. A different existing secret wins. Review any conflicting or read-only user setting manually. Workspace and folder keys are never imported into your user account or erased. If you configured only a workspace key, use **InfraNodus Graph: Set API Key** and remove the old setting manually. Rotate any key that was shared or committed. Older versions can delete the migrated secret if you downgrade.
 
+SecretStorage is local to each machine. If Settings Sync removes the old setting on another machine before migration, run **InfraNodus Graph: Set API Key** there. If secure storage is unavailable, unlock your system keychain and retry. The extension will not send a request with a plaintext fallback key.
+
 ## How to Position the Extension in the Right Sidebar
 
 By default, the extension is positioned on the left, next to the Explorer panel. You might want to move it to the right sidebar.

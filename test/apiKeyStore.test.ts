@@ -142,6 +142,17 @@ test("a queued clear stays cleared after restart", async () => {
 	assert.equal(await new ApiKeyStore(secrets, legacy).get(), undefined);
 });
 
+test("failed deletion reports failure and allows retry", async () => {
+	const { keys, secrets, state } = fixture("alpha", "alpha");
+	const remove = secrets.delete;
+	secrets.delete = async () => { throw new Error("locked"); };
+	await assert.rejects(keys.save(""), /locked/);
+	assert.equal(state.secret, "alpha");
+	secrets.delete = remove;
+	assert.equal(await keys.save(""), false);
+	assert.equal(await keys.get(), undefined);
+});
+
 test("replacement wins over an in-flight migration", async () => {
 	const { keys } = fixture(undefined, "alpha");
 	await Promise.all([keys.get(), keys.save("beta")]);

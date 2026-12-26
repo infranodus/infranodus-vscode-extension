@@ -9,7 +9,19 @@ import { ApiKeyStore } from "./apiKeyStore";
 function createApiKeyStore(secrets: vscode.SecretStorage) {
 	const section = "infranodus-graph-view";
 	// Earlier versions saved globally. Never promote a workspace override into a shared secret.
-	const userKey = () => vscode.workspace.getConfiguration(section).inspect<string>("apiKey")?.globalValue;
+	let warnedWorkspace = false;
+	const userKey = () => {
+		const setting = vscode.workspace.getConfiguration(section).inspect<string>("apiKey");
+		if (!warnedWorkspace && (setting?.workspaceValue || vscode.workspace.workspaceFolders?.some(folder =>
+			vscode.workspace.getConfiguration(section, folder.uri).inspect<string>("apiKey")?.workspaceFolderValue
+		))) {
+			warnedWorkspace = true;
+			void vscode.window.showWarningMessage(
+				"InfraNodus ignores legacy workspace keys. Use InfraNodus Graph: Set API Key for this user and remove workspace copies manually.",
+			);
+		}
+		return setting?.globalValue;
+	};
 	return new ApiKeyStore(secrets, {
 		get: userKey,
 		clear: () => vscode.workspace.getConfiguration(section).update(
@@ -2497,7 +2509,13 @@ class InfraNodusViewProvider implements vscode.WebviewViewProvider {
 	}
 
 	public async getApiKey(): Promise<string | undefined> {
-		return this.apiKeys.get();
+		try {
+			return await this.apiKeys.get();
+		} catch {
+			const message = "InfraNodus could not access or verify SecretStorage. Check your system keychain and retry. No legacy key was removed.";
+			void vscode.window.showErrorMessage(message);
+			throw new Error(message);
+		}
 	}
 
 	private notifyNoApiKey() {

@@ -11,6 +11,8 @@ test("compiled extension migrates only user settings and handles cancel, save an
 	let stored;
 	let input;
 	let edits = 0;
+	let warnings = 0;
+	let errors = 0;
 	const configuration = {
 		inspect(name) {
 			assert.equal(name, "apiKey");
@@ -47,6 +49,8 @@ test("compiled extension migrates only user settings and handles cancel, save an
 				return input;
 			},
 			showInformationMessage() {},
+			showWarningMessage() { warnings++; },
+			showErrorMessage() { errors++; },
 		},
 		commands: {
 			registerCommand(name, callback) { commands.set(name, callback); },
@@ -82,4 +86,11 @@ test("compiled extension migrates only user settings and handles cancel, save an
 	await setKey();
 	assert.equal(await graph.getApiKey(), undefined);
 	assert.equal(edits, 1);
+	assert.equal(warnings, 1);
+	user = "example-retry";
+	secrets.store = async () => { throw new Error("locked"); };
+	await assert.rejects(graph.getApiKey(), /SecretStorage/);
+	assert.equal(errors, 1);
+	assert.equal(user, "example-retry");
+	assert.equal(warnings, 1);
 });
